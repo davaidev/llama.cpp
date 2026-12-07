@@ -5929,7 +5929,11 @@ vk_device ggml_vk_get_device(size_t idx) {
         device->serialize_submissions = getenv("GGML_VK_SERIALIZE_SUBMISSIONS") != nullptr;
 
         device->disable_fusion = getenv("GGML_VK_DISABLE_FUSION") != nullptr;
-        device->disable_stream_k = getenv("GGML_VK_DISABLE_STREAM_K") != nullptr;
+        // CrabiX: stream-k is off unless GGML_VK_ENABLE_STREAM_K is set. On coopmat2
+        // (RTX 4090 Laptop) it still makes prompt batches at depth far slower at b13045:
+        // Bonsai 2.5 27B Q2_0 pp512 @ d16384 109 t/s with it, 1059 without.
+        device->disable_stream_k = getenv("GGML_VK_ENABLE_STREAM_K") == nullptr ||
+                                   getenv("GGML_VK_DISABLE_STREAM_K") != nullptr;
         device->force_stream_k = getenv("GGML_VK_FORCE_STREAM_K") != nullptr;
 
         device->disable_descriptor_reuse = getenv("GGML_VK_DISABLE_DESCRIPTOR_REUSE") != nullptr;
