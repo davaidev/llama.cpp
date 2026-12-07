@@ -23,7 +23,10 @@ else()
     add_subdirectory(quantize)
     if (LLAMA_BUILD_SERVER)
         # the chat app lives in ui/apps/chat, outside tools/
-        add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../ui/apps/chat ${CMAKE_BINARY_DIR}/ui/apps/chat)
+        # CrabiX fork: ui/ is dropped (Windows path limit in a cargo git checkout).
+        if (EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/../ui/apps/chat)
+            add_subdirectory(${CMAKE_CURRENT_SOURCE_DIR}/../ui/apps/chat ${CMAKE_BINARY_DIR}/ui/apps/chat)
+        endif()
         add_subdirectory(cli)
         add_subdirectory(server)
     endif()
