@@ -12,6 +12,8 @@
 
 #import <Metal/Metal.h>
 
+#include <math.h>
+
 #undef MIN
 #undef MAX
 #define MIN(a, b) ((a) < (b) ? (a) : (b))
@@ -67,6 +69,9 @@ struct ggml_metal {
 
     // extra command buffers for things like getting, setting and copying tensors
     NSMutableArray * cmd_bufs_ext;
+
+    // moving average of one abortable prompt chunk's GPU time, 0 until measured
+    double abort_chunk_s;
 
     // buffers to release after async Metal operations complete
     // if Metal released them, it would do so on a Metal-internal thread without an autorelease pool, which could cause leaks
@@ -182,6 +187,7 @@ ggml_metal_t ggml_metal_init(ggml_metal_device_t dev) {
         }
 
         res->cmd_bufs_ext = [[NSMutableArray alloc] init];
+        res->abort_chunk_s = 0.0;
         res->buf_refs     = [[NSMutableArray alloc] init];
 
         res->cmd_buf_last = nil;
@@ -471,15 +477,20 @@ bool ggml_metal_cpy_tensor_async(ggml_metal_t ctx_src, ggml_metal_t ctx_dst, con
     }
 }
 
-// a graph with at least this many tokens per MUL_MAT is a prompt batch: it is
-// computed in GGML_METAL_ABORT_CHUNKS command buffers, committed one at a time,
-// so an abort callback stops it between chunks instead of after the whole graph
+// a graph with at least this many tokens per MUL_MAT is a prompt batch: with an abort
+// callback set it is computed in chunks of GGML_METAL_ABORT_CHUNK_NODES nodes, each
+// committed as soon as it is encoded (as the n_cb == 1 path below), and the callback is
+// asked before each chunk. the GPU time committed and not yet finished is kept under
+// GGML_METAL_ABORT_TARGET_S, from the context's measured GPU time of finished chunks (the media
+// engine's F-58 rule: size command buffers by GPU time, not by a fixed count), so an
+// abort waits for at most about that long
 //
 // the max src1->ne[1] over MUL_MATs is n_tokens for a single-sequence batch; a
 // decode of >= 32 sequences, or a non-fused GDN chunking pass (padded to 64),
 // also qualifies: still correct, only chunked
-#define GGML_METAL_ABORT_MIN_TOKENS 32
-#define GGML_METAL_ABORT_CHUNKS     16
+#define GGML_METAL_ABORT_MIN_TOKENS  32
+#define GGML_METAL_ABORT_CHUNK_NODES 256
+#define GGML_METAL_ABORT_TARGET_S    0.1
 
 static int64_t ggml_metal_graph_n_tokens(const struct ggml_cgraph * gf) {
     int64_t n = 1;
@@ -516,75 +527,106 @@ static void ggml_metal_encode_range(ggml_metal_t ctx, id<MTLCommandBuffer> cmd_b
     ggml_metal_op_free(ctx_op);
 }
 
-// the graph in chunks, at most two committed at a time: chunk c is encoded while
-// c - 1 runs, committed after the abort callback said no, and only then is c - 1
-// waited on, so the GPU never idles between chunks and an abort waits for at most
-// two chunks. on abort nothing is left running. the last chunk is left running,
-// as the single-buffer path leaves the whole graph
-//
-// on an abort llama_decode returns 2 but cannot roll a recurrent / hybrid memory
-// back by a whole ubatch (rs_max): the caller restores its own state checkpoint
-static enum ggml_status ggml_metal_graph_compute_abortable(ggml_metal_t ctx, struct ggml_cgraph * gf) {
-    int bounds[GGML_METAL_ABORT_CHUNKS + 1];
-    {
-        const int per = (gf->n_nodes + GGML_METAL_ABORT_CHUNKS - 1) / GGML_METAL_ABORT_CHUNKS;
+// fold a finished chunk's GPU time into the context's average
+static void ggml_metal_abort_measure(ggml_metal_t ctx, id<MTLCommandBuffer> cmd_buf) {
+    const double gpu_s = [cmd_buf GPUEndTime] - [cmd_buf GPUStartTime];
+    if (gpu_s > 0.0) {
+        ctx->abort_chunk_s = ctx->abort_chunk_s > 0.0 ? 0.8*ctx->abort_chunk_s + 0.2*gpu_s : gpu_s;
+    }
+}
 
-        int i = 0;
-        bounds[0] = 0;
-        for (int c = 1; c < GGML_METAL_ABORT_CHUNKS; ++c) {
-            const int target = MIN(c*per, gf->n_nodes);
-            while (i < target) {
-                // a fusion cannot span two command buffers
-                i += ggml_metal_fusion_max(gf, i);
-            }
-            bounds[c] = MIN(i, gf->n_nodes);
+// wait for a committed chunk and measure it
+static bool ggml_metal_abort_wait(ggml_metal_t ctx, id<MTLCommandBuffer> cmd_buf) {
+    [cmd_buf waitUntilCompleted];
+
+    if ([cmd_buf status] != MTLCommandBufferStatusCompleted) {
+        GGML_LOG_ERROR("%s: error: command buffer failed with status %d\n", __func__, (int) [cmd_buf status]);
+        if ([cmd_buf status] == MTLCommandBufferStatusError) {
+            GGML_LOG_ERROR("error: %s\n", [[cmd_buf error].localizedDescription UTF8String]);
         }
-        bounds[GGML_METAL_ABORT_CHUNKS] = gf->n_nodes;
+        ctx->has_error = true;
+        return false;
     }
 
+    ggml_metal_abort_measure(ctx, cmd_buf);
+
+    return true;
+}
+
+// on abort llama_decode returns 2 but cannot roll a recurrent / hybrid memory
+// back by a whole ubatch (rs_max): the caller restores its own state checkpoint.
+// every committed chunk is waited on before an abort returns, so nothing is left
+// running; on success the last chunks are left running, as the other paths leave
+// the whole graph
+static enum ggml_status ggml_metal_graph_compute_abortable(ggml_metal_t ctx, struct ggml_cgraph * gf) {
     id<MTLCommandQueue> queue = ggml_metal_device_get_queue(ctx->dev);
 
-    // committed and not yet waited on
-    id<MTLCommandBuffer> running = nil;
+    // committed and not yet waited on, oldest first
+    NSMutableArray * inflight = [NSMutableArray array];
 
-    for (int c = 0; c < GGML_METAL_ABORT_CHUNKS; ++c) {
-        if (bounds[c] >= bounds[c + 1]) {
-            continue;
+    bool aborted = false;
+
+    for (int i0 = 0; i0 < gf->n_nodes; ) {
+        if (ctx->abort_callback(ctx->abort_callback_data)) {
+            aborted = true;
+            break;
         }
+
+        // a fusion cannot span two command buffers, so a chunk ends at the end of a fusable group
+        int i1 = i0;
+        while (i1 < MIN(i0 + GGML_METAL_ABORT_CHUNK_NODES, gf->n_nodes)) {
+            i1 += ggml_metal_fusion_max(gf, i1);
+        }
+        i1 = MIN(i1, gf->n_nodes);
 
         id<MTLCommandBuffer> cmd_buf = [queue commandBufferWithUnretainedReferences];
+        [cmd_buf retain];
+        [cmd_buf enqueue];
 
-        ggml_metal_encode_range(ctx, cmd_buf, bounds[c], bounds[c + 1]);
+        ggml_metal_encode_range(ctx, cmd_buf, i0, i1);
 
-        const bool aborted = ctx->abort_callback(ctx->abort_callback_data);
+        [cmd_buf commit];
 
-        if (!aborted) {
-            [cmd_buf commit];
+        // checked and released by ggml_metal_synchronize
+        [ctx->cmd_bufs_ext addObject:cmd_buf];
+        ctx->cmd_buf_last = cmd_buf;
 
-            // released by ggml_metal_synchronize once completed
-            [cmd_buf retain];
-            [ctx->cmd_bufs_ext addObject:cmd_buf];
-            ctx->cmd_buf_last = cmd_buf;
+        [inflight addObject:cmd_buf];
+
+        // measure the chunks that already finished, without waiting, so the
+        // average follows this graph even when no wait below happens
+        while (inflight.count > 0 && [inflight[0] status] >= MTLCommandBufferStatusCompleted) {
+            // an errored chunk: the wait reports it and sets has_error
+            if (!ggml_metal_abort_wait(ctx, inflight[0])) {
+                return GGML_STATUS_FAILED;
+            }
+            [inflight removeObjectAtIndex:0];
         }
 
-        if (running != nil) {
-            [running waitUntilCompleted];
+        // two in flight until a chunk was measured; the clamp is applied in
+        // double, before the cast
+        const double chunk_s = ctx->abort_chunk_s;
+        const int max_inflight = chunk_s > 0.0
+            ? (int) MAX(2.0, MIN(64.0, ceil(GGML_METAL_ABORT_TARGET_S/chunk_s)))
+            : 2;
 
-            if ([running status] != MTLCommandBufferStatusCompleted) {
-                GGML_LOG_ERROR("%s: error: command buffer failed with status %d\n", __func__, (int) [running status]);
-                if ([running status] == MTLCommandBufferStatusError) {
-                    GGML_LOG_ERROR("error: %s\n", [[running error].localizedDescription UTF8String]);
-                }
-                ctx->has_error = true;
+        while ((int) inflight.count > max_inflight) {
+            if (!ggml_metal_abort_wait(ctx, inflight[0])) {
+                return GGML_STATUS_FAILED;
+            }
+            [inflight removeObjectAtIndex:0];
+        }
+
+        i0 = i1;
+    }
+
+    if (aborted) {
+        for (id<MTLCommandBuffer> cmd_buf in inflight) {
+            if (!ggml_metal_abort_wait(ctx, cmd_buf)) {
                 return GGML_STATUS_FAILED;
             }
         }
-
-        if (aborted) {
-            return GGML_STATUS_ABORTED;
-        }
-
-        running = cmd_buf;
+        return GGML_STATUS_ABORTED;
     }
 
     return GGML_STATUS_SUCCESS;
